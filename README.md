@@ -1,2 +1,66 @@
-# 2026-12-14-videos-to-articles
-a videos to articles pipeline
+# Videos to Articles
+
+A Spring Batch application that turns the videos on [youtube.com/@coffeesoftware](https://www.youtube.com/@coffeesoftware) into blog articles.
+Everything runs locally: no API keys, no cloud bills.
+
+## The pipeline
+
+The `videosToArticles` job has five steps.
+Each step works from what is still pending in PostgreSQL, so you can stop the job at any time and rerun it; it picks up where it left off.
+
+1. **discover** - lists every video on the channel with `yt-dlp` and records it in the `video` table.
+2. **download** - downloads each video's audio track, several at once (`vta.download-concurrency`), and converts it to 16 kHz mono WAV with `ffmpeg`.
+3. **transcribe** - sends each WAV to Whisper through Spring AI's `TranscriptionModel`, stores the transcript, and deletes the WAV.
+4. **evaluate** - asks an LLM (Spring AI `ChatClient` on Ollama) to score the transcript from 0 to 100 as article material.
+5. **write** - for every video scoring at least `vta.worthy-score`, the LLM writes a Markdown article into `~/vta-data/articles/`.
+
+A failure on one video (YouTube refuses it, a model hiccup) is recorded in `video.last_error` and the job moves on.
+The video is retried on later runs until it has failed `vta.max-attempts` times.
+
+### Disk safety
+
+Before every download, conversion, transcription and article write, the job checks free disk space.
+If the disk holding `vta.data-directory` has less than `vta.min-free-disk-gb` (default 100 GB) free, the job fails immediately rather than continuing.
+
+## The models
+
+* **Whisper**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) with the `large-v3-turbo` model, running natively so it gets the Apple Silicon GPU.
+  Its server speaks the OpenAI transcription API, so the app uses the stock Spring AI OpenAI transcription client pointed at `localhost`.
+* **LLM**: [Ollama](https://ollama.com), also native for GPU access.
+  The default model is `gpt-oss:20b`; set `spring.ai.ollama.chat.model` to use another one, for example `gpt-oss:120b`.
+
+Swapping in hosted OpenAI Whisper is a matter of setting `spring.ai.openai.api-key` and removing `spring.ai.openai.audio.transcription.base-url`.
+
+## Running it
+
+Prerequisites: Java 25, Docker, `yt-dlp`, `ffmpeg`, `whisper.cpp` (`brew install whisper-cpp`) and Ollama.
+
+```shell
+# 1. the Whisper model (1.6 GB)
+mkdir -p ~/.whisper-models
+curl -L -o ~/.whisper-models/ggml-large-v3-turbo.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+
+# 2. the Whisper server, on an OpenAI-compatible path
+whisper-server -m ~/.whisper-models/ggml-large-v3-turbo.bin --port 8178 \
+  --inference-path /v1/audio/transcriptions -t 8
+
+# 3. the LLM
+ollama pull gpt-oss:20b
+
+# 4. the job (PostgreSQL is started from compose.yaml automatically)
+./mvnw spring-boot:run
+```
+
+Useful overrides: `--vta.max-videos=2` for a quick trial, `--spring.ai.ollama.chat.model=gpt-oss:120b` for better writing.
+
+If YouTube starts demanding sign-in, export cookies to a Netscape-format file and point `vta.cookies-file` at it (the default is `~/.yt-secrets/cookies.txt`).
+
+## Checking progress
+
+```shell
+docker compose exec postgres psql -U vta -c \
+  "select count(*) total, count(downloaded_at) downloaded, count(transcribed_at) transcribed,
+          count(evaluated_at) evaluated, count(*) filter (where worthy) worthy, count(written_at) written,
+          count(last_error) errors from video"
+```

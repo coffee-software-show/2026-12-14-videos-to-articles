@@ -68,38 +68,46 @@ class YouTube {
             collect(child, entries);
     }
 
+    record Download(Path video, Path wav) {
+    }
+
     /**
-     * Downloads the best audio track for a video and converts it to 16 kHz mono WAV, which is what Whisper
-     * wants. Returns the path to the WAV file.
+     * Downloads the full video (best quality, merged to mp4) and keeps it, then extracts a 16 kHz mono WAV from it,
+     * which is what Whisper wants. Nothing is ever deleted; existing files are reused.
      */
-    Path downloadAudio(String videoId) throws Exception {
-        var dir = properties.audioDirectory();
-        Files.createDirectories(dir);
-        var wav = dir.resolve(videoId + ".wav");
-        if (Files.exists(wav) && Files.size(wav) > 0)
-            return wav;
+    Download download(String videoId) throws Exception {
+        var videosDir = properties.videosDirectory();
+        var audioDir = properties.audioDirectory();
+        Files.createDirectories(videosDir);
+        Files.createDirectories(audioDir);
 
-        diskGuard.check();
-        var command = base();
-        command.addAll(List.of("-f", "bestaudio", "--no-playlist", "--no-part", "-o",
-                dir.resolve(videoId + ".%(ext)s").toString(), "--print", "after_move:filepath",
-                "https://www.youtube.com/watch?v=" + videoId));
-        var downloaded = Path.of(run(command, 60).strip().lines().reduce((a, b) -> b).orElseThrow());
-
-        var tmp = dir.resolve(videoId + ".wav.tmp");
-        try {
+        var video = existingVideo(videosDir, videoId);
+        if (video == null) {
             diskGuard.check();
+            var command = base();
+            command.addAll(List.of("-f", "bv*+ba/b", "--merge-output-format", "mp4", "--no-playlist", "-o",
+                    videosDir.resolve(videoId + ".%(ext)s").toString(), "--print", "after_move:filepath",
+                    "https://www.youtube.com/watch?v=" + videoId));
+            video = Path.of(run(command, 120).strip().lines().reduce((a, b) -> b).orElseThrow());
+            log.info("downloaded video {} to {} ({} MB)", videoId, video, Files.size(video) / (1024 * 1024));
         }
-        catch (DiskGuard.DiskSpaceException e) {
-            Files.deleteIfExists(downloaded);
-            throw e;
+
+        var wav = audioDir.resolve(videoId + ".wav");
+        if (!(Files.exists(wav) && Files.size(wav) > 0)) {
+            diskGuard.check();
+            var tmp = audioDir.resolve(videoId + ".wav.tmp");
+            run(List.of(properties.ffmpeg(), "-nostdin", "-y", "-loglevel", "error", "-i", video.toString(), "-vn",
+                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", tmp.toString()), 30);
+            Files.move(tmp, wav);
         }
-        run(List.of(properties.ffmpeg(), "-nostdin", "-y", "-loglevel", "error", "-i", downloaded.toString(), "-ar",
-                "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", tmp.toString()), 30);
-        Files.move(tmp, wav);
-        Files.deleteIfExists(downloaded);
-        log.info("downloaded audio for {} to {}", videoId, wav);
-        return wav;
+        return new Download(video, wav);
+    }
+
+    private static Path existingVideo(Path dir, String videoId) throws IOException {
+        try (var files = Files.list(dir)) {
+            var finished = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(videoId) + "\\.(mp4|mkv|webm)");
+            return files.filter(f -> finished.matcher(f.getFileName().toString()).matches()).findFirst().orElse(null);
+        }
     }
 
     private List<String> base() {

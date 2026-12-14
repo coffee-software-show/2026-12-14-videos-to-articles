@@ -22,6 +22,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -31,8 +32,9 @@ import java.util.function.Supplier;
  * The videos-to-articles job:
  * <ol>
  * <li>{@code discover} lists every video on the channel and records it in PostgreSQL</li>
- * <li>{@code download} fetches each video's audio, several at a time, and converts it to 16 kHz WAV</li>
- * <li>{@code transcribe} sends each WAV to Whisper (via Spring AI) and stores the transcript</li>
+ * <li>{@code download} fetches each long-form video, several at a time, keeps it, and extracts a 16 kHz WAV</li>
+ * <li>{@code transcribe} sends each WAV to Whisper (via Spring AI), stores the transcript, and moves the WAV to
+ * {@code audio/finished}</li>
  * <li>{@code evaluate} asks an LLM whether the transcript would make a good article</li>
  * <li>{@code write} has the LLM write an article for every transcript that made the cut</li>
  * </ol>
@@ -57,19 +59,23 @@ class Pipeline {
 
     @Bean
     Step discover(JobRepository repository, PlatformTransactionManager tx, YouTube youTube, Videos videos,
-            DiskGuard diskGuard) {
+            DiskGuard diskGuard, VtaProperties properties) {
         return new StepBuilder("discover", repository).tasklet((contribution, context) -> {
             diskGuard.check();
             var entries = youTube.list();
-            entries.forEach(videos::upsert);
-            log.info("discovered {} videos", entries.size());
+            var longForm = entries.stream()
+                .filter(e -> e.durationSeconds() == null || e.durationSeconds() >= properties.minDurationSeconds())
+                .toList();
+            longForm.forEach(videos::upsert);
+            log.info("discovered {} long-form videos (skipped {} shorter than {}s)", longForm.size(),
+                    entries.size() - longForm.size(), properties.minDurationSeconds());
             return RepeatStatus.FINISHED;
         }, tx).build();
     }
 
     // download
 
-    record Downloaded(String id, Path wav) {
+    record Downloaded(String id, YouTube.Download files) {
     }
 
     @Bean
@@ -86,8 +92,9 @@ class Pipeline {
         var concurrency = Math.max(1, properties.downloadConcurrency());
         var executor = new SimpleAsyncTaskExecutor("download-");
         executor.setConcurrencyLimit(concurrency);
-        ItemProcessor<String, Downloaded> processor = guarded(videos, id -> new Downloaded(id, youTube.downloadAudio(id)));
-        ItemWriter<Downloaded> writer = chunk -> chunk.forEach(d -> videos.downloaded(d.id(), d.wav().toString()));
+        ItemProcessor<String, Downloaded> processor = guarded(videos, id -> new Downloaded(id, youTube.download(id)));
+        ItemWriter<Downloaded> writer = chunk -> chunk
+            .forEach(d -> videos.downloaded(d.id(), d.files().video().toString(), d.files().wav().toString()));
         return new StepBuilder("download", repository).<String, Downloaded>chunk(concurrency)
             .reader(downloadReader)
             .processor(processor)
@@ -110,7 +117,7 @@ class Pipeline {
 
     @Bean
     Step transcribe(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> transcribeReader,
-            TranscriptionModel whisper, Videos videos, DiskGuard diskGuard) {
+            TranscriptionModel whisper, Videos videos, DiskGuard diskGuard, VtaProperties properties) {
         ItemProcessor<String, Transcribed> processor = guarded(videos, id -> {
             diskGuard.check();
             var video = videos.get(id);
@@ -124,9 +131,12 @@ class Pipeline {
             return new Transcribed(id, wav, text.strip());
         });
         ItemWriter<Transcribed> writer = chunk -> {
+            var finished = properties.finishedAudioDirectory();
+            Files.createDirectories(finished);
             for (var t : chunk) {
-                videos.transcribed(t.id(), t.transcript());
-                Files.deleteIfExists(t.wav()); // the transcript is all we need; give the disk back
+                var moved = t.wav().getParent().equals(finished) ? t.wav()
+                        : Files.move(t.wav(), finished.resolve(t.wav().getFileName()), StandardCopyOption.REPLACE_EXISTING);
+                videos.transcribed(t.id(), t.transcript(), moved.toString());
             }
         };
         return new StepBuilder("transcribe", repository).<String, Transcribed>chunk(1)

@@ -40,8 +40,10 @@ class Videos {
             .single();
     }
 
+    /** Only long-form videos: anything known to be shorter than {@code vta.min-duration-seconds} is left alone. */
     List<String> needingDownload() {
-        return ids("transcribed_at is null and downloaded_at is null");
+        return ids("video_path is null and coalesce(duration_seconds, 1000000) >= "
+                + properties.minDurationSeconds());
     }
 
     List<String> needingTranscription() {
@@ -63,17 +65,18 @@ class Videos {
             .list();
     }
 
-    void downloaded(String id, String audioPath) {
-        db.sql("update video set audio_path = ?, downloaded_at = now(), last_error = null, attempts = 0 where id = ?")
-            .params(audioPath, id)
-            .update();
+    void downloaded(String id, String videoPath, String audioPath) {
+        db.sql("""
+                update video set video_path = ?, audio_path = ?, downloaded_at = now(), last_error = null,
+                    attempts = 0 where id = ?
+                """).params(videoPath, audioPath, id).update();
     }
 
-    void transcribed(String id, String transcript) {
+    void transcribed(String id, String transcript, String audioPath) {
         db.sql("""
-                update video set transcript = ?, transcribed_at = now(), audio_path = null, last_error = null,
+                update video set transcript = ?, transcribed_at = now(), audio_path = ?, last_error = null,
                     attempts = 0 where id = ?
-                """).params(transcript, id).update();
+                """).params(transcript, audioPath, id).update();
     }
 
     void evaluated(String id, int score, boolean worthy, String verdict) {

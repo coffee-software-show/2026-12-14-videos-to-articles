@@ -17,13 +17,23 @@ import java.nio.file.Path;
  * @param downloadConcurrency  how many videos to download at the same time
  * @param minFreeDiskGb        if the data directory's disk has less than this many GB free, the job stops
  * @param maxAttempts          give up on a video after this many failures in any one stage
+ * @param minDurationSeconds   skip anything shorter than this (Shorts and teasers); only long-form videos
  */
 @ConfigurationProperties(prefix = "vta")
 record VtaProperties(String channelUrl, Path dataDirectory, String ytDlp, String ffmpeg, Path cookiesFile,
-                     int maxVideos, int worthyScore, int downloadConcurrency, long minFreeDiskGb, int maxAttempts) {
+                     int maxVideos, int worthyScore, int downloadConcurrency, long minFreeDiskGb, int maxAttempts,
+                     int minDurationSeconds) {
 
     Path audioDirectory() {
         return dataDirectory.resolve("audio");
+    }
+
+    Path videosDirectory() {
+        return dataDirectory.resolve("videos");
+    }
+
+    Path finishedAudioDirectory() {
+        return audioDirectory().resolve("finished");
     }
 
     Path articlesDirectory() {

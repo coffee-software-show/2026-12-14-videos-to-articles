@@ -34,7 +34,7 @@ class Editor {
             interviews, conference talks by other people, keynotes, news, reports, opinion pieces, and videos
             where the host does not write code.
 
-            Use the opening of the transcript to judge what the video really is. If the host is not building
+            Use the transcript excerpts to judge what the video really is. If the host is not building
             code in the video, answer "none". Otherwise pick the repository that holds the code for THIS video,
             and only when its name or description is about the same specific topic; being close in date is not
             enough on its own. If unsure, answer "none": a wrong repository is much worse than no repository.
@@ -45,7 +45,7 @@ class Editor {
             Uploaded: {uploaded}
             Description: {description}
 
-            OPENING OF THE TRANSCRIPT
+            EXCERPTS FROM THE TRANSCRIPT (beginning, middle and end)
             {transcript}
 
             CANDIDATE REPOSITORIES (date | name | description)
@@ -113,6 +113,9 @@ class Editor {
               language tag) generously, quoting the real code from the repository, trimmed to the relevant
               part with imports and boilerplate left out. Walk through the code in the order the speaker
               builds and explains it, and connect each block to the speaker's explanation.
+            - First check that the repository really is the code for this video. If its code clearly has
+              nothing to do with what the transcript describes, ignore the repository entirely, do not link
+              it, and only include code the transcript makes unambiguous.
             - Never write code that is not in the repository. If the speaker describes something that the
               repository does not contain, describe it in prose. Use the repository's real names for classes,
               methods, dependencies and configuration keys, even when the transcript mis-hears them.""";

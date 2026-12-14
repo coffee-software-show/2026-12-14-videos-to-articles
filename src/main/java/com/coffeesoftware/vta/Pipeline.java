@@ -106,7 +106,7 @@ class Pipeline {
             var transcript = video.transcript();
             var answer = editor.match(video.title(), video.uploadDate().toString(),
                     description.length() > 1500 ? description.substring(0, 1500) : description,
-                    transcript.length() > 6000 ? transcript.substring(0, 6000) : transcript, listing.toString());
+                    sample(transcript), listing.toString());
             var chosen = candidates.stream()
                 .map(GitHub.Repository::name)
                 .filter(n -> n.equalsIgnoreCase(answer.repository() == null ? "" : answer.repository().strip()))
@@ -319,6 +319,16 @@ class Pipeline {
     private static ItemReader<String> queue(Supplier<List<String>> ids) {
         var queue = new ConcurrentLinkedQueue<>(ids.get());
         return queue::poll;
+    }
+
+    /** The start, middle and end of a long transcript, so a slow intro doesn't hide the demo. */
+    static String sample(String transcript) {
+        var slice = 3000;
+        if (transcript.length() <= slice * 3)
+            return transcript;
+        var middle = transcript.length() / 2 - slice / 2;
+        return transcript.substring(0, slice) + "\n[...]\n" + transcript.substring(middle, middle + slice)
+                + "\n[...]\n" + transcript.substring(transcript.length() - slice);
     }
 
     private static String slug(String title) {

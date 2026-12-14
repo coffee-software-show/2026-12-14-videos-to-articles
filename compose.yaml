@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: 'postgres:18'
+    environment:
+      - 'POSTGRES_DB=vta'
+      - 'POSTGRES_PASSWORD=secret'
+      - 'POSTGRES_USER=vta'
+    ports:
+      - '5432'
+    volumes:
+      - 'vta-pgdata:/var/lib/postgresql'
+volumes:
+  vta-pgdata: {}

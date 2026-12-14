@@ -22,16 +22,20 @@ class Editor {
     private static final String EVALUATE = """
             You are the editor of a technical blog for Java and Spring developers.
             Below is the auto-generated transcript of a video titled "{title}".
-            Decide how good a standalone written article this video would make.
+            A skilled writer will rewrite it into an article, so judge the SUBSTANCE, not the delivery.
+            Spoken transcripts always ramble, repeat themselves, contain filler, and refer to things on screen;
+            the writer fixes all of that. Do not lower the score for those things.
+
+            Ask: is there enough real technical teaching here (concepts, APIs, code, configuration, a demo that
+            is explained, trade-offs, opinions grounded in experience) for a useful standalone article?
 
             Score from 0 to 100:
-            - 80-100: substantial, coherent technical teaching (concepts, code, demos with explanation) that
-              would make a useful article on its own.
-            - 50-79: some useful technical content, but thin, rambling, or heavily dependent on visuals.
-            - 0-49: little to write about: trailers, short teasers, mostly chit-chat, announcements with no
+            - 80-100: a real tutorial or deep dive; a developer would learn something concrete.
+            - 60-79: some useful technical content, but short or shallow; maybe a brief article.
+            - 0-59: little to write about: trailers, teasers, livestream small talk, announcements with no
               substance, music, or a transcript that is garbled or mostly empty.
 
-            Be strict and honest. Briefly explain your reasoning in two to four sentences.
+            Explain your reasoning in two to four sentences.
 
             TRANSCRIPT:
             {transcript}
@@ -45,9 +49,16 @@ class Editor {
             - Write in the first person as the speaker, keeping their tone, enthusiasm and humor, but tighten
               it up: no filler, no "um", no "in this video", no "like and subscribe".
             - Lead with a short hook that says why the topic matters, then teach it step by step.
-            - Use headings, short paragraphs, and fenced code blocks (with a language tag) wherever the
-              speaker shows or describes code or configuration. Reconstruct code faithfully from what is said;
-              never invent APIs that are not mentioned in the transcript.
+            - Be thorough: cover every substantive point, step and insight in the transcript, in the order
+              that teaches best. A long, dense video deserves a long article (1500 to 3000 words); a short one
+              a shorter article. Do not summarize away the details; they are the value.
+            - Use headings and short paragraphs.
+            - Code accuracy matters more than anything else. Include a fenced code block (with a language tag)
+              only when the transcript makes the exact code clear: identifiers, annotations and structure the
+              speaker actually says or reads out. Never guess at annotations, class names, method signatures,
+              dependency names or configuration keys. When the speaker shows code on screen without reading it
+              out, describe what it does in prose instead of writing code. A correct article with less code beats
+              a code-heavy article with invented code.
             - The transcript is machine generated; silently fix obvious mis-hearings of technical terms
               (for example "spring boot", "GraalVM", "Kotlin", "JDBC").
             - Never use the em dash character; use a plain hyphen instead.
@@ -77,7 +88,12 @@ class Editor {
             .user(u -> u.text(WRITE).param("title", title).param("url", url).param("transcript", transcript))
             .call()
             .entity(Article.class);
-        return new Article(article.title(), article.markdown().replace('—', '-'));
+        return new Article(plain(article.title()), plain(article.markdown()));
+    }
+
+    /** Normalizes the assorted dashes and hyphens models like to emit to a plain hyphen. */
+    static String plain(String text) {
+        return text.replaceAll("[\\u2010\\u2011\\u2012\\u2013\\u2014\\u2015\\u2212]", "-");
     }
 
 }

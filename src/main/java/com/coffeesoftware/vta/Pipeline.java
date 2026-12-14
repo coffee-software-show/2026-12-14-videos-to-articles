@@ -1,0 +1,256 @@
+package com.coffeesoftware.vta;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.ai.audio.transcription.TranscriptionModel;
+import org.springframework.batch.core.configuration.annotation.StepScope;
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+import org.springframework.batch.core.job.parameters.RunIdIncrementer;
+import org.springframework.batch.core.repository.JobRepository;
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+import org.springframework.batch.infrastructure.item.ItemReader;
+import org.springframework.batch.infrastructure.item.ItemWriter;
+import org.springframework.batch.infrastructure.repeat.RepeatStatus;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.task.SimpleAsyncTaskExecutor;
+import org.springframework.transaction.PlatformTransactionManager;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Supplier;
+
+/**
+ * The videos-to-articles job:
+ * <ol>
+ * <li>{@code discover} lists every video on the channel and records it in PostgreSQL</li>
+ * <li>{@code download} fetches each video's audio, several at a time, and converts it to 16 kHz WAV</li>
+ * <li>{@code transcribe} sends each WAV to Whisper (via Spring AI) and stores the transcript</li>
+ * <li>{@code evaluate} asks an LLM whether the transcript would make a good article</li>
+ * <li>{@code write} has the LLM write an article for every transcript that made the cut</li>
+ * </ol>
+ * Every step works from what is pending in the database, so the job is safe to rerun at any time.
+ */
+@Configuration
+class Pipeline {
+
+    private static final Logger log = LoggerFactory.getLogger(Pipeline.class);
+
+    @Bean
+    Job videosToArticlesJob(JobRepository repository, Step discover, Step download, Step transcribe, Step evaluate,
+            Step write) {
+        return new JobBuilder("videosToArticles", repository).incrementer(new RunIdIncrementer())
+            .start(discover)
+            .next(download)
+            .next(transcribe)
+            .next(evaluate)
+            .next(write)
+            .build();
+    }
+
+    @Bean
+    Step discover(JobRepository repository, PlatformTransactionManager tx, YouTube youTube, Videos videos,
+            DiskGuard diskGuard) {
+        return new StepBuilder("discover", repository).tasklet((contribution, context) -> {
+            diskGuard.check();
+            var entries = youTube.list();
+            entries.forEach(videos::upsert);
+            log.info("discovered {} videos", entries.size());
+            return RepeatStatus.FINISHED;
+        }, tx).build();
+    }
+
+    // download
+
+    record Downloaded(String id, Path wav) {
+    }
+
+    @Bean
+    @StepScope
+    ItemReader<String> downloadReader(Videos videos) {
+        return queue(videos::needingDownload);
+    }
+
+    @Bean
+    Step download(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> downloadReader,
+            YouTube youTube, Videos videos, VtaProperties properties) {
+        // in Spring Batch 6 the step's task executor processes the items of a chunk concurrently, so the
+        // chunk size is the number of videos we download at once
+        var concurrency = Math.max(1, properties.downloadConcurrency());
+        var executor = new SimpleAsyncTaskExecutor("download-");
+        executor.setConcurrencyLimit(concurrency);
+        ItemProcessor<String, Downloaded> processor = guarded(videos, id -> new Downloaded(id, youTube.downloadAudio(id)));
+        ItemWriter<Downloaded> writer = chunk -> chunk.forEach(d -> videos.downloaded(d.id(), d.wav().toString()));
+        return new StepBuilder("download", repository).<String, Downloaded>chunk(concurrency)
+            .reader(downloadReader)
+            .processor(processor)
+            .writer(writer)
+            .transactionManager(tx)
+            .taskExecutor(executor)
+            .build();
+    }
+
+    // transcribe
+
+    record Transcribed(String id, Path wav, String transcript) {
+    }
+
+    @Bean
+    @StepScope
+    ItemReader<String> transcribeReader(Videos videos) {
+        return queue(videos::needingTranscription);
+    }
+
+    @Bean
+    Step transcribe(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> transcribeReader,
+            TranscriptionModel whisper, Videos videos, DiskGuard diskGuard) {
+        ItemProcessor<String, Transcribed> processor = guarded(videos, id -> {
+            diskGuard.check();
+            var video = videos.get(id);
+            var wav = Path.of(video.audioPath());
+            var started = Instant.now();
+            var text = whisper.transcribe(new FileSystemResource(wav));
+            if (text == null || text.isBlank())
+                throw new IllegalStateException("whisper returned an empty transcript");
+            log.info("transcribed {} ({} chars) in {}s", id, text.length(),
+                    Instant.now().getEpochSecond() - started.getEpochSecond());
+            return new Transcribed(id, wav, text.strip());
+        });
+        ItemWriter<Transcribed> writer = chunk -> {
+            for (var t : chunk) {
+                videos.transcribed(t.id(), t.transcript());
+                Files.deleteIfExists(t.wav()); // the transcript is all we need; give the disk back
+            }
+        };
+        return new StepBuilder("transcribe", repository).<String, Transcribed>chunk(1)
+            .reader(transcribeReader)
+            .processor(processor)
+            .writer(writer)
+            .transactionManager(tx)
+            .build();
+    }
+
+    // evaluate
+
+    record Evaluated(String id, Editor.Evaluation evaluation) {
+    }
+
+    @Bean
+    @StepScope
+    ItemReader<String> evaluateReader(Videos videos) {
+        return queue(videos::needingEvaluation);
+    }
+
+    @Bean
+    Step evaluate(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> evaluateReader,
+            Editor editor, Videos videos, VtaProperties properties) {
+        ItemProcessor<String, Evaluated> processor = guarded(videos, id -> {
+            var video = videos.get(id);
+            var evaluation = editor.evaluate(video.title(), video.transcript());
+            log.info("evaluated {} \"{}\": {}/100", id, video.title(), evaluation.score());
+            return new Evaluated(id, evaluation);
+        });
+        ItemWriter<Evaluated> writer = chunk -> chunk.forEach(e -> videos.evaluated(e.id(), e.evaluation().score(),
+                e.evaluation().score() >= properties.worthyScore(), e.evaluation().reasoning()));
+        return new StepBuilder("evaluate", repository).<String, Evaluated>chunk(1)
+            .reader(evaluateReader)
+            .processor(processor)
+            .writer(writer)
+            .transactionManager(tx)
+            .build();
+    }
+
+    // write
+
+    record Written(String id, Editor.Article article, Path path) {
+    }
+
+    @Bean
+    @StepScope
+    ItemReader<String> writeReader(Videos videos) {
+        return queue(videos::needingArticle);
+    }
+
+    @Bean
+    Step write(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> writeReader, Editor editor,
+            Videos videos, VtaProperties properties, DiskGuard diskGuard) {
+        ItemProcessor<String, Written> processor = guarded(videos, id -> {
+            diskGuard.check();
+            var video = videos.get(id);
+            var article = editor.write(video.title(), video.url(), video.transcript());
+            var dir = properties.articlesDirectory();
+            Files.createDirectories(dir);
+            var path = dir.resolve(id + "-" + slug(article.title()) + ".md");
+            Files.writeString(path, frontMatter(video, article) + article.markdown().strip() + "\n");
+            log.info("wrote article for {}: {}", id, path);
+            return new Written(id, article, path);
+        });
+        ItemWriter<Written> writer = chunk -> chunk.forEach(
+                w -> videos.written(w.id(), w.article().title(), w.article().markdown(), w.path().toString()));
+        return new StepBuilder("write", repository).<String, Written>chunk(1)
+            .reader(writeReader)
+            .processor(processor)
+            .writer(writer)
+            .transactionManager(tx)
+            .build();
+    }
+
+    // plumbing
+
+    interface Work<O> {
+
+        O apply(String id) throws Exception;
+
+    }
+
+    /**
+     * Runs one video through a stage. An ordinary failure (a video YouTube won't serve, a model hiccup) is recorded
+     * against that video and the stage moves on; it gets retried on the next run until it hits
+     * {@code vta.max-attempts}. Running low on disk is never swallowed: it fails the step and stops the job.
+     */
+    private static <O> ItemProcessor<String, O> guarded(Videos videos, Work<O> work) {
+        return id -> {
+            try {
+                return work.apply(id);
+            }
+            catch (DiskGuard.DiskSpaceException e) {
+                throw e;
+            }
+            catch (Exception e) {
+                log.warn("failed on video {}: {}", id, e.toString());
+                videos.failed(id, e);
+                return null;
+            }
+        };
+    }
+
+    /** A thread-safe reader over the ids that are pending when the step starts. */
+    private static ItemReader<String> queue(Supplier<List<String>> ids) {
+        var queue = new ConcurrentLinkedQueue<>(ids.get());
+        return queue::poll;
+    }
+
+    private static String slug(String title) {
+        var slug = title.toLowerCase().replaceAll("[^a-z0-9]+", "-").replaceAll("(^-|-$)", "");
+        return slug.length() > 80 ? slug.substring(0, 80) : slug;
+    }
+
+    private static String frontMatter(Videos.Video video, Editor.Article article) {
+        return """
+                ---
+                title: "%s"
+                video: %s
+                video_title: "%s"
+                ---
+
+                """.formatted(article.title().replace("\"", "\\\""), video.url(), video.title().replace("\"", "\\\""));
+    }
+
+}

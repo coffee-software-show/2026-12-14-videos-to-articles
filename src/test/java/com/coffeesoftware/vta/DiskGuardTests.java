@@ -14,7 +14,7 @@ class DiskGuardTests {
     Path dir;
 
     private DiskGuard guard(long minFreeGb) {
-        return new DiskGuard(new VtaProperties("x", dir, "yt-dlp", "ffmpeg", null, 0, 70, 1, minFreeGb, 3, 180));
+        return new DiskGuard(new VtaProperties("x", dir, "yt-dlp", "ffmpeg", null, 0, 70, 1, minFreeGb, 3, 180, "org", 45, 1000));
     }
 
     @Test

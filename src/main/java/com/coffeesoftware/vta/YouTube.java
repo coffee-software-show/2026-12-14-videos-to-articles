@@ -3,13 +3,14 @@ package com.coffeesoftware.vta;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -20,7 +21,8 @@ import java.util.concurrent.TimeUnit;
 @Component
 class YouTube {
 
-    record Entry(String id, String title, String url, Integer durationSeconds) {
+    record Entry(String id, String title, String url, Integer durationSeconds, LocalDate uploadDate,
+                 String description) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(YouTube.class);
@@ -38,34 +40,32 @@ class YouTube {
     }
 
     /**
-     * Lists every video on the channel (the uploads tab), newest first, without downloading anything.
+     * Lists every video on the channel (the uploads tab), newest first, with its upload date and description,
+     * without downloading any media.
      */
     List<Entry> list() throws Exception {
         var command = base();
-        command.addAll(List.of("--flat-playlist", "--dump-single-json"));
+        command.addAll(List.of("--skip-download", "--ignore-errors", "--print",
+                "%(.{id,title,duration,upload_date,description})j"));
         if (properties.maxVideos() > 0)
             command.addAll(List.of("--playlist-end", Integer.toString(properties.maxVideos())));
         command.add(properties.channelUrl());
-        var output = run(command, 10);
-        var root = json.readTree(output);
         var entries = new ArrayList<Entry>();
-        collect(root, entries);
-        return entries;
-    }
-
-    private void collect(JsonNode node, List<Entry> entries) {
-        var children = node.get("entries");
-        if (children == null) {
+        for (var line : run(command, 30, true).lines().toList()) {
+            if (!line.startsWith("{"))
+                continue;
+            var node = json.readTree(line);
             var id = node.path("id").asString(null);
-            if (id != null && node.path("ie_key").asString("Youtube").equals("Youtube")) {
-                var duration = node.path("duration");
-                entries.add(new Entry(id, node.path("title").asString(id), "https://www.youtube.com/watch?v=" + id,
-                        duration.isNumber() ? duration.asInt() : null));
-            }
-            return;
+            if (id == null)
+                continue;
+            var duration = node.path("duration");
+            var uploaded = node.path("upload_date").asString(null);
+            entries.add(new Entry(id, node.path("title").asString(id), "https://www.youtube.com/watch?v=" + id,
+                    duration.isNumber() ? duration.asInt() : null,
+                    uploaded == null ? null : LocalDate.parse(uploaded, DateTimeFormatter.BASIC_ISO_DATE),
+                    node.path("description").asString("")));
         }
-        for (var child : children)
-            collect(child, entries);
+        return entries;
     }
 
     record Download(Path video, Path wav) {
@@ -119,6 +119,11 @@ class YouTube {
     }
 
     private static String run(List<String> command, int timeoutMinutes) throws IOException, InterruptedException {
+        return run(command, timeoutMinutes, false);
+    }
+
+    private static String run(List<String> command, int timeoutMinutes, boolean tolerateFailure)
+            throws IOException, InterruptedException {
         var stdout = Files.createTempFile("vta", ".out");
         var stderr = Files.createTempFile("vta", ".err");
         try {
@@ -129,7 +134,7 @@ class YouTube {
                 process.destroyForcibly();
                 throw new IOException("timed out after " + timeoutMinutes + "m: " + command);
             }
-            if (process.exitValue() != 0)
+            if (process.exitValue() != 0 && !(tolerateFailure && Files.size(stdout) > 0))
                 throw new IOException("exit " + process.exitValue() + " from " + command.getFirst() + ": "
                         + Files.readString(stderr, StandardCharsets.UTF_8).strip());
             return Files.readString(stdout, StandardCharsets.UTF_8);

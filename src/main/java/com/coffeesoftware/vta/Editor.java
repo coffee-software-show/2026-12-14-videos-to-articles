@@ -4,7 +4,8 @@ import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Component;
 
 /**
- * The editorial brain: decides whether a transcript is worth turning into an article, and if so, writes it.
+ * The editorial brain: matches videos to their code, decides whether a transcript is worth turning into an
+ * article, and if so, writes it.
  */
 @Component
 class Editor {
@@ -18,6 +19,38 @@ class Editor {
 
     record Article(String title, String markdown) {
     }
+
+    /**
+     * @param repository the name of the matching repository, or "none"
+     * @param reason     one or two sentences explaining the choice
+     */
+    record RepositoryMatch(String repository, String reason) {
+    }
+
+    private static final String MATCH = """
+            A YouTube video and a list of GitHub repositories from the same channel are below.
+            The channel host usually publishes one repository with the code they write in a video, named with a
+            date and a few keywords, and dated within a few weeks of the video. Many videos have no repository:
+            interviews, conference talks by other people, keynotes, news, reports, opinion pieces, and videos
+            where the host does not write code.
+
+            Use the opening of the transcript to judge what the video really is. If the host is not building
+            code in the video, answer "none". Otherwise pick the repository that holds the code for THIS video,
+            and only when its name or description is about the same specific topic; being close in date is not
+            enough on its own. If unsure, answer "none": a wrong repository is much worse than no repository.
+            Answer with the exact repository name or "none".
+
+            VIDEO
+            Title: {title}
+            Uploaded: {uploaded}
+            Description: {description}
+
+            OPENING OF THE TRANSCRIPT
+            {transcript}
+
+            CANDIDATE REPOSITORIES (date | name | description)
+            {candidates}
+            """;
 
     private static final String EVALUATE = """
             You are the editor of a technical blog for Java and Spring developers.
@@ -53,22 +86,36 @@ class Editor {
               that teaches best. A long, dense video deserves a long article (1500 to 3000 words); a short one
               a shorter article. Do not summarize away the details; they are the value.
             - Use headings and short paragraphs.
+            {code_guidance}
+            - The transcript is machine generated; silently fix obvious mis-hearings of technical terms
+              (for example "spring boot", "GraalVM", "Kotlin", "JDBC").
+            - Never use the em dash character; use a plain hyphen instead.
+            - Put each full sentence on its own line in the Markdown source.
+            - End with a short wrap-up and a link back to the video{repository_link}.
+            - Do not include a top-level "#" title in the markdown; return the title separately.
+
+            TRANSCRIPT:
+            {transcript}
+            {source}
+            """;
+
+    private static final String CODE_FROM_TRANSCRIPT = """
             - Code accuracy matters more than anything else. Include a fenced code block (with a language tag)
               only when the transcript makes the exact code clear: identifiers, annotations and structure the
               speaker actually says or reads out. Never guess at annotations, class names, method signatures,
               dependency names or configuration keys. When the speaker shows code on screen without reading it
               out, describe what it does in prose instead of writing code. A correct article with less code beats
-              a code-heavy article with invented code.
-            - The transcript is machine generated; silently fix obvious mis-hearings of technical terms
-              (for example "spring boot", "GraalVM", "Kotlin", "JDBC").
-            - Never use the em dash character; use a plain hyphen instead.
-            - Put each full sentence on its own line in the Markdown source.
-            - End with a short wrap-up and a link back to the video.
-            - Do not include a top-level "#" title in the markdown; return the title separately.
+              a code-heavy article with invented code.""";
 
-            TRANSCRIPT:
-            {transcript}
-            """;
+    private static final String CODE_FROM_REPOSITORY = """
+            - The complete source code shown in the video is provided below, from the repository at
+              {repository_url}. It is the source of truth for every code block. Use fenced code blocks (with a
+              language tag) generously, quoting the real code from the repository, trimmed to the relevant
+              part with imports and boilerplate left out. Walk through the code in the order the speaker
+              builds and explains it, and connect each block to the speaker's explanation.
+            - Never write code that is not in the repository. If the speaker describes something that the
+              repository does not contain, describe it in prose. Use the repository's real names for classes,
+              methods, dependencies and configuration keys, even when the transcript mis-hears them.""";
 
     private final ChatClient ai;
 
@@ -83,9 +130,33 @@ class Editor {
             .entity(Evaluation.class);
     }
 
-    Article write(String title, String url, String transcript) {
+    RepositoryMatch match(String title, String uploaded, String description, String transcript, String candidates) {
+        return ai.prompt()
+            .user(u -> u.text(MATCH)
+                .param("title", title)
+                .param("uploaded", uploaded)
+                .param("description", description)
+                .param("transcript", transcript)
+                .param("candidates", candidates))
+            .call()
+            .entity(RepositoryMatch.class);
+    }
+
+    /**
+     * Writes the article. When {@code repositoryUrl} and {@code source} are given, the article quotes the real code
+     * from the repository; otherwise it only includes code the transcript makes unambiguous.
+     */
+    Article write(String title, String url, String transcript, String repositoryUrl, String source) {
+        var withCode = repositoryUrl != null && source != null && !source.isBlank();
         var article = ai.prompt()
-            .user(u -> u.text(WRITE).param("title", title).param("url", url).param("transcript", transcript))
+            .user(u -> u.text(WRITE)
+                .param("title", title)
+                .param("url", url)
+                .param("transcript", transcript)
+                .param("code_guidance", withCode ? CODE_FROM_REPOSITORY.replace("{repository_url}", repositoryUrl)
+                        : CODE_FROM_TRANSCRIPT)
+                .param("repository_link", withCode ? " and to the code at " + repositoryUrl : "")
+                .param("source", withCode ? "\nSOURCE CODE FROM " + repositoryUrl + ":\n" + source : ""))
             .call()
             .entity(Article.class);
         return new Article(plain(article.title()), plain(article.markdown()));

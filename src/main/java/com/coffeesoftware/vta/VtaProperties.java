@@ -18,11 +18,14 @@ import java.nio.file.Path;
  * @param minFreeDiskGb        if the data directory's disk has less than this many GB free, the job stops
  * @param maxAttempts          give up on a video after this many failures in any one stage
  * @param minDurationSeconds   skip anything shorter than this (Shorts and teasers); only long-form videos
+ * @param githubOrg            the GitHub organization holding the code for the videos
+ * @param repositoryWindowDays a repository is a candidate for a video if dated within this many days of the upload
+ * @param codeBudgetChars      how much of a repository's source to hand the LLM when writing
  */
 @ConfigurationProperties(prefix = "vta")
 record VtaProperties(String channelUrl, Path dataDirectory, String ytDlp, String ffmpeg, Path cookiesFile,
                      int maxVideos, int worthyScore, int downloadConcurrency, long minFreeDiskGb, int maxAttempts,
-                     int minDurationSeconds) {
+                     int minDurationSeconds, String githubOrg, int repositoryWindowDays, int codeBudgetChars) {
 
     Path audioDirectory() {
         return dataDirectory.resolve("audio");
@@ -34,6 +37,10 @@ record VtaProperties(String channelUrl, Path dataDirectory, String ytDlp, String
 
     Path finishedAudioDirectory() {
         return audioDirectory().resolve("finished");
+    }
+
+    Path repositoriesDirectory() {
+        return dataDirectory.resolve("repositories");
     }
 
     Path articlesDirectory() {

@@ -3,6 +3,7 @@ package com.coffeesoftware.vta;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.time.LocalDate;
 import java.util.List;
 
 /**
@@ -13,7 +14,7 @@ import java.util.List;
 class Videos {
 
     record Video(String id, String title, String url, String audioPath, String transcript, Boolean worthy,
-                 String verdict) {
+                 String verdict, LocalDate uploadDate, String description, String repository) {
     }
 
     private final JdbcClient db;
@@ -27,14 +28,23 @@ class Videos {
 
     void upsert(YouTube.Entry entry) {
         db.sql("""
-                insert into video (id, title, url, duration_seconds) values (?, ?, ?, ?)
+                insert into video (id, title, url, duration_seconds, upload_date, description)
+                values (?, ?, ?, ?, ?, ?)
                 on conflict (id) do update set title = excluded.title,
-                    duration_seconds = coalesce(excluded.duration_seconds, video.duration_seconds)
-                """).params(entry.id(), entry.title(), entry.url(), entry.durationSeconds()).update();
+                    duration_seconds = coalesce(excluded.duration_seconds, video.duration_seconds),
+                    upload_date = coalesce(excluded.upload_date, video.upload_date),
+                    description = coalesce(excluded.description, video.description)
+                """)
+            .params(entry.id(), entry.title(), entry.url(), entry.durationSeconds(), entry.uploadDate(),
+                    entry.description())
+            .update();
     }
 
     Video get(String id) {
-        return db.sql("select id, title, url, audio_path, transcript, worthy, verdict from video where id = ?")
+        return db.sql("""
+                select id, title, url, audio_path, transcript, worthy, verdict, upload_date, description, repository
+                from video where id = ?
+                """)
             .param(id)
             .query(Video.class)
             .single();
@@ -50,12 +60,16 @@ class Videos {
         return ids("transcribed_at is null and downloaded_at is not null");
     }
 
+    List<String> needingCodeMatch() {
+        return ids("matched_at is null and upload_date is not null and transcribed_at is not null");
+    }
+
     List<String> needingEvaluation() {
         return ids("transcribed_at is not null and evaluated_at is null");
     }
 
     List<String> needingArticle() {
-        return ids("worthy and written_at is null");
+        return ids("worthy and written_at is null and matched_at is not null");
     }
 
     private List<String> ids(String where) {
@@ -77,6 +91,12 @@ class Videos {
                 update video set transcript = ?, transcribed_at = now(), audio_path = ?, last_error = null,
                     attempts = 0 where id = ?
                 """).params(transcript, audioPath, id).update();
+    }
+
+    void matched(String id, String repository, String reason) {
+        db.sql("update video set repository = ?, repository_reason = ?, matched_at = now() where id = ?")
+            .params(repository, reason, id)
+            .update();
     }
 
     void evaluated(String id, int score, boolean worthy, String verdict) {

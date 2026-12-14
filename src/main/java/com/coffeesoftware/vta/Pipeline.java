@@ -35,8 +35,10 @@ import java.util.function.Supplier;
  * <li>{@code download} fetches each long-form video, several at a time, keeps it, and extracts a 16 kHz WAV</li>
  * <li>{@code transcribe} sends each WAV to Whisper (via Spring AI), stores the transcript, and moves the WAV to
  * {@code audio/finished}</li>
+ * <li>{@code matchCode} finds the GitHub repository with each video's code, if it has one</li>
  * <li>{@code evaluate} asks an LLM whether the transcript would make a good article</li>
- * <li>{@code write} has the LLM write an article for every transcript that made the cut</li>
+ * <li>{@code write} has the LLM write an article for every transcript that made the cut, quoting the real code
+ * from the matched repository</li>
  * </ol>
  * Every step works from what is pending in the database, so the job is safe to rerun at any time.
  */
@@ -46,12 +48,13 @@ class Pipeline {
     private static final Logger log = LoggerFactory.getLogger(Pipeline.class);
 
     @Bean
-    Job videosToArticlesJob(JobRepository repository, Step discover, Step download, Step transcribe, Step evaluate,
-            Step write) {
+    Job videosToArticlesJob(JobRepository repository, Step discover, Step matchCode, Step download, Step transcribe,
+            Step evaluate, Step write) {
         return new JobBuilder("videosToArticles", repository).incrementer(new RunIdIncrementer())
             .start(discover)
             .next(download)
             .next(transcribe)
+            .next(matchCode)
             .next(evaluate)
             .next(write)
             .build();
@@ -71,6 +74,59 @@ class Pipeline {
                     entries.size() - longForm.size(), properties.minDurationSeconds());
             return RepeatStatus.FINISHED;
         }, tx).build();
+    }
+
+    // match code
+
+    record Matched(String id, String repository, String reason) {
+    }
+
+    @Bean
+    @StepScope
+    ItemReader<String> matchReader(Videos videos) {
+        return queue(videos::needingCodeMatch);
+    }
+
+    @Bean
+    Step matchCode(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> matchReader,
+            GitHub gitHub, Editor editor, Videos videos) {
+        ItemProcessor<String, Matched> processor = guarded(videos, id -> {
+            var video = videos.get(id);
+            var linked = gitHub.linkedRepository(video.description());
+            if (linked != null)
+                return log(new Matched(id, linked, "linked from the video description"), video);
+            var candidates = gitHub.candidates(video.uploadDate());
+            if (candidates.isEmpty())
+                return log(new Matched(id, null, "no repositories dated near the upload"), video);
+            var listing = new StringBuilder();
+            for (var c : candidates)
+                listing.append(c.created()).append(" | ").append(c.name()).append(" | ").append(c.description())
+                    .append('\n');
+            var description = video.description() == null ? "" : video.description();
+            var transcript = video.transcript();
+            var answer = editor.match(video.title(), video.uploadDate().toString(),
+                    description.length() > 1500 ? description.substring(0, 1500) : description,
+                    transcript.length() > 6000 ? transcript.substring(0, 6000) : transcript, listing.toString());
+            var chosen = candidates.stream()
+                .map(GitHub.Repository::name)
+                .filter(n -> n.equalsIgnoreCase(answer.repository() == null ? "" : answer.repository().strip()))
+                .findFirst()
+                .orElse(null);
+            return log(new Matched(id, chosen, answer.reason()), video);
+        });
+        ItemWriter<Matched> writer = chunk -> chunk.forEach(m -> videos.matched(m.id(), m.repository(), m.reason()));
+        return new StepBuilder("matchCode", repository).<String, Matched>chunk(1)
+            .reader(matchReader)
+            .processor(processor)
+            .writer(writer)
+            .transactionManager(tx)
+            .build();
+    }
+
+    private static Matched log(Matched matched, Videos.Video video) {
+        log.info("code for {} \"{}\": {} ({})", video.id(), video.title(),
+                matched.repository() == null ? "none" : matched.repository(), matched.reason());
+        return matched;
     }
 
     // download
@@ -190,15 +246,17 @@ class Pipeline {
 
     @Bean
     Step write(JobRepository repository, PlatformTransactionManager tx, ItemReader<String> writeReader, Editor editor,
-            Videos videos, VtaProperties properties, DiskGuard diskGuard) {
+            Videos videos, VtaProperties properties, DiskGuard diskGuard, GitHub gitHub) {
         ItemProcessor<String, Written> processor = guarded(videos, id -> {
             diskGuard.check();
             var video = videos.get(id);
-            var article = editor.write(video.title(), video.url(), video.transcript());
+            var repositoryUrl = video.repository() == null ? null : gitHub.url(video.repository());
+            var source = video.repository() == null ? null : gitHub.sourceBundle(video.repository());
+            var article = editor.write(video.title(), video.url(), video.transcript(), repositoryUrl, source);
             var dir = properties.articlesDirectory();
             Files.createDirectories(dir);
             var path = dir.resolve(id + "-" + slug(article.title()) + ".md");
-            Files.writeString(path, frontMatter(video, article) + article.markdown().strip() + "\n");
+            Files.writeString(path, frontMatter(video, article, repositoryUrl) + article.markdown().strip() + "\n");
             log.info("wrote article for {}: {}", id, path);
             return new Written(id, article, path);
         });
@@ -252,15 +310,18 @@ class Pipeline {
         return slug.length() > 80 ? slug.substring(0, 80) : slug;
     }
 
-    private static String frontMatter(Videos.Video video, Editor.Article article) {
+    private static String frontMatter(Videos.Video video, Editor.Article article, String repositoryUrl) {
         return """
                 ---
                 title: "%s"
                 video: %s
                 video_title: "%s"
+                date: %s
+                code: %s
                 ---
 
-                """.formatted(article.title().replace("\"", "\\\""), video.url(), video.title().replace("\"", "\\\""));
+                """.formatted(article.title().replace("\"", "\\\""), video.url(),
+                video.title().replace("\"", "\\\""), video.uploadDate(), repositoryUrl == null ? "" : repositoryUrl);
     }
 
 }

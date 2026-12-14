@@ -148,7 +148,23 @@ class Pipeline {
         var concurrency = Math.max(1, properties.downloadConcurrency());
         var executor = new SimpleAsyncTaskExecutor("download-");
         executor.setConcurrencyLimit(concurrency);
-        ItemProcessor<String, Downloaded> processor = guarded(videos, id -> new Downloaded(id, youTube.download(id)));
+        // once YouTube says "confirm you're not a bot", stop asking it for anything else this run: the remaining
+        // videos stay pending (without burning an attempt) and get picked up by a later run
+        var blocked = new java.util.concurrent.atomic.AtomicBoolean();
+        ItemProcessor<String, Downloaded> download = guarded(videos, id -> new Downloaded(id, youTube.download(id)));
+        ItemProcessor<String, Downloaded> processor = id -> {
+            if (blocked.get())
+                return null;
+            try {
+                return download.process(id);
+            }
+            catch (YouTube.BlockedException e) {
+                if (blocked.compareAndSet(false, true))
+                    log.warn("YouTube is asking us to prove we're not a bot; skipping the remaining downloads this "
+                            + "run. Provide signed-in cookies via vta.cookies-file, or wait and rerun later.");
+                return null;
+            }
+        };
         ItemWriter<Downloaded> writer = chunk -> chunk
             .forEach(d -> videos.downloaded(d.id(), d.files().video().toString(), d.files().wav().toString()));
         return new StepBuilder("download", repository).<String, Downloaded>chunk(concurrency)
@@ -288,7 +304,7 @@ class Pipeline {
             try {
                 return work.apply(id);
             }
-            catch (DiskGuard.DiskSpaceException e) {
+            catch (DiskGuard.DiskSpaceException | YouTube.BlockedException e) {
                 throw e;
             }
             catch (Exception e) {

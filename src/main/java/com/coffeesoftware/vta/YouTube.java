@@ -68,6 +68,15 @@ class YouTube {
         return entries;
     }
 
+    /** YouTube refused us with its "Sign in to confirm you're not a bot" check. */
+    static final class BlockedException extends RuntimeException {
+
+        BlockedException(String message) {
+            super(message);
+        }
+
+    }
+
     record Download(Path video, Path wav) {
     }
 
@@ -133,6 +142,11 @@ class YouTube {
             if (!process.waitFor(timeoutMinutes, TimeUnit.MINUTES)) {
                 process.destroyForcibly();
                 throw new IOException("timed out after " + timeoutMinutes + "m: " + command);
+            }
+            if (process.exitValue() != 0 && !(tolerateFailure && Files.size(stdout) > 0)) {
+                var error = Files.readString(stderr, StandardCharsets.UTF_8).strip();
+                if (error.contains("confirm you") && error.contains("not a bot"))
+                    throw new BlockedException(error);
             }
             if (process.exitValue() != 0 && !(tolerateFailure && Files.size(stdout) > 0))
                 throw new IOException("exit " + process.exitValue() + " from " + command.getFirst() + ": "

@@ -12,7 +12,7 @@ Each step works from what is still pending in PostgreSQL, so you can stop the jo
 2. **download** - downloads each video's audio track, several at once (`vta.download-concurrency`), and converts it to 16 kHz mono WAV with `ffmpeg`.
 3. **transcribe** - sends each WAV to Whisper through Spring AI's `TranscriptionModel`, stores the transcript, and deletes the WAV.
 4. **evaluate** - asks an LLM (Spring AI `ChatClient` on Ollama) to score the transcript from 0 to 100 as article material.
-5. **write** - for every video scoring at least `vta.worthy-score`, the LLM writes a Markdown article into `~/vta-data/articles/`.
+5. **write** - for every video scoring at least `vta.worthy-score`, the LLM writes a Markdown article into `articles/` under the data directory.
 
 A failure on one video (YouTube refuses it, a model hiccup) is recorded in `video.last_error` and the job moves on.
 The video is retried on later runs until it has failed `vta.max-attempts` times.
@@ -30,6 +30,15 @@ If the disk holding `vta.data-directory` has less than `vta.min-free-disk-gb` (d
   The default model is `gpt-oss:120b` (65 GB; it fits comfortably in 128 GB of unified memory); set `spring.ai.ollama.chat.model` to use another one, for example `qwen3:32b` on smaller machines.
 
 Swapping in hosted OpenAI Whisper is a matter of setting `spring.ai.openai.api-key` and removing `spring.ai.openai.audio.transcription.base-url`.
+
+## Where the data goes
+
+Everything the pipeline writes lives under one root folder, `vta.data-directory`:
+`videos/` (full MP4s), `audio/` and `audio/finished/` (16 kHz WAVs), `articles/` (Markdown), `repositories/` (cloned code).
+It defaults to `~/Drive/developer-advocacy/videos-to-articles-data` (a Synology Drive folder that syncs to the NAS).
+Set it with the `VTA_DATA_DIRECTORY` environment variable or `--vta.data-directory=/some/path`.
+Transcripts, scores and article text are also kept in PostgreSQL; back them up with
+`docker compose exec -T postgres pg_dump -U vta vta > "$VTA_DATA_DIRECTORY/vta.sql"`.
 
 ## Running it
 

@@ -344,10 +344,12 @@ class Pipeline {
                 video_title: "%s"
                 date: %s
                 code: %s
+                code_blocks_removed: %d
                 ---
 
                 """.formatted(article.title().replace("\"", "\\\""), video.url(),
-                video.title().replace("\"", "\\\""), video.uploadDate(), repositoryUrl == null ? "" : repositoryUrl);
+                video.title().replace("\"", "\\\""), video.uploadDate(), repositoryUrl == null ? "" : repositoryUrl,
+                article.removedCodeBlocks());
     }
 
 }

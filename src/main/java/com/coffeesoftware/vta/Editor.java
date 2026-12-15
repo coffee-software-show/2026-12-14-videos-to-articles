@@ -1,5 +1,7 @@
 package com.coffeesoftware.vta;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Component;
 
@@ -17,7 +19,16 @@ class Editor {
     record Evaluation(int score, String reasoning) {
     }
 
-    record Article(String title, String markdown) {
+    /** What the model returns. */
+    record Draft(String title, String markdown) {
+    }
+
+    /**
+     * A finished article.
+     * @param removedCodeBlocks code blocks that never matched the repository, even after asking for fixes, and
+     *                          were cut from the article
+     */
+    record Article(String title, String markdown, int removedCodeBlocks) {
     }
 
     /**
@@ -120,6 +131,10 @@ class Editor {
               repository does not contain, describe it in prose. Use the repository's real names for classes,
               methods, dependencies and configuration keys, even when the transcript mis-hears them.""";
 
+    private static final Logger log = LoggerFactory.getLogger(Editor.class);
+
+    private static final int FIX_ATTEMPTS = 2;
+
     private final ChatClient ai;
 
     Editor(ChatClient.Builder builder) {
@@ -151,7 +166,30 @@ class Editor {
      */
     Article write(String title, String url, String transcript, String repositoryUrl, String source) {
         var withCode = repositoryUrl != null && source != null && !source.isBlank();
-        var article = ai.prompt()
+        var draft = draft(title, url, transcript, repositoryUrl, source, withCode, "");
+        if (!withCode)
+            return new Article(draft.title(), draft.markdown(), 0);
+
+        // the model is told to quote only real code, but it sometimes invents plausible code anyway, so check
+        // every block against the repository; ask for a fix with the offending blocks, and cut what remains
+        for (var attempt = 1; attempt <= FIX_ATTEMPTS; attempt++) {
+            var unverified = CodeCheck.unverified(draft.markdown(), source);
+            if (unverified.isEmpty())
+                return new Article(draft.title(), draft.markdown(), 0);
+            log.info("\"{}\": {} code block(s) not found in {}; asking for a fix (attempt {})", title,
+                    unverified.size(), repositoryUrl, attempt);
+            draft = draft(title, url, transcript, repositoryUrl, source, true, feedback(unverified));
+        }
+        var unverified = CodeCheck.unverified(draft.markdown(), source);
+        if (!unverified.isEmpty())
+            log.warn("\"{}\": removing {} code block(s) that are still not in {}", title, unverified.size(),
+                    repositoryUrl);
+        return new Article(draft.title(), CodeCheck.without(draft.markdown(), unverified), unverified.size());
+    }
+
+    private Draft draft(String title, String url, String transcript, String repositoryUrl, String source,
+            boolean withCode, String feedback) {
+        var draft = ai.prompt()
             .user(u -> u.text(WRITE)
                 .param("title", title)
                 .param("url", url)
@@ -159,10 +197,27 @@ class Editor {
                 .param("code_guidance", withCode ? CODE_FROM_REPOSITORY.replace("{repository_url}", repositoryUrl)
                         : CODE_FROM_TRANSCRIPT)
                 .param("repository_link", withCode ? " and to the code at " + repositoryUrl : "")
-                .param("source", withCode ? "\nSOURCE CODE FROM " + repositoryUrl + ":\n" + source : ""))
+                .param("source", (withCode ? "\nSOURCE CODE FROM " + repositoryUrl + ":\n" + source : "") + feedback))
             .call()
-            .entity(Article.class);
-        return new Article(plain(article.title()), plain(article.markdown()));
+            .entity(Draft.class);
+        return new Draft(plain(draft.title()), plain(draft.markdown()));
+    }
+
+    private static String feedback(java.util.List<CodeCheck.Block> unverified) {
+        var text = new StringBuilder("""
+
+                IMPORTANT - YOUR PREVIOUS DRAFT INVENTED CODE.
+                These code blocks from your previous draft do not appear in the repository source above:
+
+                """);
+        for (var block : unverified)
+            text.append("```").append(block.language()).append('\n').append(block.code()).append("```\n\n");
+        text.append("""
+                Write the article again. Every code block must be copied verbatim (apart from indentation) from
+                the repository source above, trimmed to the relevant lines. Where the repository has no code for
+                something the speaker discusses, explain it in prose with no code block.
+                """);
+        return text.toString();
     }
 
     /** Normalizes the assorted dashes and hyphens models like to emit to a plain hyphen. */

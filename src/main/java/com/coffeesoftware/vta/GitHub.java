@@ -58,8 +58,12 @@ class GitHub {
         this.diskGuard = diskGuard;
     }
 
-    String url(String name) {
-        return "https://github.com/" + properties.githubOrg() + "/" + name;
+    /**
+     * A repository is usually just a name in {@code vta.github-org}, but can also be a full {@code owner/name} for
+     * code that lives elsewhere (set by hand in the {@code video.repository} column).
+     */
+    String url(String repository) {
+        return "https://github.com/" + (repository.contains("/") ? repository : properties.githubOrg() + "/" + repository);
     }
 
     /** Every repository in the organization; fetched once per run. */
@@ -111,7 +115,7 @@ class GitHub {
      * then the rest, until the character budget is used up. Clones (shallow) on first use and never deletes.
      */
     String sourceBundle(String name) throws Exception {
-        var dir = properties.repositoriesDirectory().resolve(name);
+        var dir = properties.repositoriesDirectory().resolve(name.replace('/', '_'));
         if (!Files.isDirectory(dir.resolve(".git"))) {
             diskGuard.check();
             Files.createDirectories(properties.repositoriesDirectory());

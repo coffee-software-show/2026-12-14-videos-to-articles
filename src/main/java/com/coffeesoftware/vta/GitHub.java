@@ -115,8 +115,10 @@ class GitHub {
         if (!Files.isDirectory(dir.resolve(".git"))) {
             diskGuard.check();
             Files.createDirectories(properties.repositoriesDirectory());
-            run(List.of("gh", "repo", "clone", properties.githubOrg() + "/" + name, dir.toString(), "--", "--depth",
-                    "1"), 10, null);
+            // https with gh as the credential helper: unlike ssh (agent) or the osxkeychain helper, this keeps
+            // working while the Mac's screen is locked
+            run(List.of("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "clone",
+                    "--depth", "1", url(name) + ".git", dir.toString()), 10, null);
             log.info("cloned {} to {}", name, dir);
         }
         var files = new ArrayList<Path>();

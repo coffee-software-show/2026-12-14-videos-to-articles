@@ -121,6 +121,9 @@ class YouTube {
 
     private List<String> base() {
         var command = new ArrayList<>(List.of(properties.ytDlp(), "--no-update", "--no-warnings", "--ignore-config"));
+        // YouTube requires solving a JavaScript challenge before it lists formats; yt-dlp needs a JS runtime for it
+        if (properties.jsRuntime() != null && !properties.jsRuntime().isBlank())
+            command.addAll(List.of("--js-runtimes", properties.jsRuntime()));
         var cookies = properties.cookiesFile();
         if (cookies != null && Files.isReadable(cookies))
             command.addAll(List.of("--cookies", cookies.toString()));

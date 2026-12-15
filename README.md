@@ -27,13 +27,13 @@ If the disk holding `vta.data-directory` has less than `vta.min-free-disk-gb` (d
 * **Whisper**: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) with the `large-v3-turbo` model, running natively so it gets the Apple Silicon GPU.
   Its server speaks the OpenAI transcription API, so the app uses the stock Spring AI OpenAI transcription client pointed at `localhost`.
 * **LLM**: [Ollama](https://ollama.com), also native for GPU access.
-  The default model is `gpt-oss:20b`; set `spring.ai.ollama.chat.model` to use another one, for example `gpt-oss:120b`.
+  The default model is `gpt-oss:120b` (65 GB; it fits comfortably in 128 GB of unified memory); set `spring.ai.ollama.chat.model` to use another one, for example `qwen3:32b` on smaller machines.
 
 Swapping in hosted OpenAI Whisper is a matter of setting `spring.ai.openai.api-key` and removing `spring.ai.openai.audio.transcription.base-url`.
 
 ## Running it
 
-Prerequisites: Java 25, Docker, `yt-dlp`, `ffmpeg`, `whisper.cpp` (`brew install whisper-cpp`) and Ollama.
+Prerequisites: Java 25, Docker, `yt-dlp`, `ffmpeg`, Node (yt-dlp uses it to solve YouTube's JavaScript challenges; set `vta.js-runtime` for Deno or Bun), `whisper.cpp` (`brew install whisper-cpp`) and Ollama.
 
 ```shell
 # 1. the Whisper model (1.6 GB)
@@ -46,15 +46,17 @@ whisper-server -m ~/.whisper-models/ggml-large-v3-turbo.bin --port 8178 \
   --inference-path /v1/audio/transcriptions -t 8
 
 # 3. the LLM
-ollama pull gpt-oss:20b
+ollama pull gpt-oss:120b
 
 # 4. the job (PostgreSQL is started from compose.yaml automatically)
 ./mvnw spring-boot:run
 ```
 
-Useful overrides: `--vta.max-videos=2` for a quick trial, `--spring.ai.ollama.chat.model=gpt-oss:120b` for better writing.
+Useful override: `--vta.max-videos=2` for a quick trial.
 
-If YouTube starts demanding sign-in, export cookies to a Netscape-format file and point `vta.cookies-file` at it (the default is `~/.yt-secrets/cookies.txt`).
+YouTube will eventually demand sign-in ("confirm you're not a bot").
+Export your signed-in youtube.com cookies in Netscape format (for example with the "Get cookies.txt LOCALLY" Chrome extension) to `~/.yt-secrets/cookies.txt`, or point `vta.cookies-file` elsewhere.
+When blocked, the download step stops asking YouTube for the rest of the run and the remaining videos stay pending.
 
 ## Checking progress
 

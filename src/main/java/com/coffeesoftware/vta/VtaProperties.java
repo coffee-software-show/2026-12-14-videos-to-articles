@@ -21,11 +21,13 @@ import java.nio.file.Path;
  * @param githubOrg            the GitHub organization holding the code for the videos
  * @param repositoryWindowDays a repository is a candidate for a video if dated within this many days of the upload
  * @param codeBudgetChars      how much of a repository's source to hand the LLM when writing
+ * @param jsRuntime            the JavaScript runtime yt-dlp uses for YouTube's challenges (deno, node, bun...)
  */
 @ConfigurationProperties(prefix = "vta")
 record VtaProperties(String channelUrl, Path dataDirectory, String ytDlp, String ffmpeg, Path cookiesFile,
                      int maxVideos, int worthyScore, int downloadConcurrency, long minFreeDiskGb, int maxAttempts,
-                     int minDurationSeconds, String githubOrg, int repositoryWindowDays, int codeBudgetChars) {
+                     int minDurationSeconds, String githubOrg, int repositoryWindowDays, int codeBudgetChars,
+                     String jsRuntime) {
 
     Path audioDirectory() {
         return dataDirectory.resolve("audio");
